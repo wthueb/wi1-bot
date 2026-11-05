@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import wi1_bot.transcoder.transcoder as t_mod
+from wi1_bot.transcoder.ffprobe import FfprobeException
 from wi1_bot.transcoder.transcoder import (
     TranscodeParams,
     Transcoder,
@@ -401,6 +402,17 @@ def test_file_stem_sanitization() -> None:
 
 
 class TestTranscodeFallback:
+    @pytest.fixture(autouse=True)
+    def mock_probe(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+        probe = MagicMock(
+            return_value={
+                "streams": [{"codec_type": "video", "nb_frames": "86400"}],
+                "format": {"duration": "3600"},
+            }
+        )
+        monkeypatch.setattr(t_mod, "ffprobe", probe)
+        return probe
+
     def _profile(
         self,
         *,
@@ -438,6 +450,82 @@ class TestTranscodeFallback:
         src.write_text("data")
         return src
 
+    @pytest.mark.parametrize(
+        ("duration", "elapsed", "nb_frames", "tag_frames", "expected_ratio", "expected_fps"),
+        [
+            ("3600", 300.0, "86400", None, 12.0, 288.0),
+            ("3600", 7200.0, "86400", None, 0.5, 12.0),
+            ("3600", 300.0, None, "86400", 12.0, 288.0),
+            ("3600", 300.0, "N/A", "86400", 12.0, 288.0),
+            ("3600", 300.0, None, None, 12.0, None),
+            ("3600", 300.0, "N/A", "invalid", 12.0, None),
+            ("3600", 300.0, "0", None, 12.0, None),
+            ("3600", 300.0, "-1", None, 12.0, None),
+            (None, 300.0, "86400", None, None, 288.0),
+            ("N/A", 300.0, "86400", None, None, 288.0),
+            ("nan", 300.0, "86400", None, None, 288.0),
+            ("inf", 300.0, "86400", None, None, 288.0),
+            ("-3600", 300.0, "86400", None, None, 288.0),
+            ("0", 300.0, "86400", None, None, 288.0),
+            ("3600", 0.0, "86400", None, None, None),
+        ],
+    )
+    def test_completion_logs_transcode_speed(
+        self,
+        transcoder: Transcoder,
+        source_file: Path,
+        tmp_path: Path,
+        mock_probe: MagicMock,
+        duration: str | None,
+        elapsed: float,
+        nb_frames: str | None,
+        tag_frames: str | None,
+        expected_ratio: float | None,
+        expected_fps: float | None,
+    ) -> None:
+        config = self._config(self._profile())
+        config.worker.tmp_dir = tmp_path / "transcode"
+        config.worker.tmp_dir.mkdir()
+        output = config.worker.tmp_dir / "The Movie-TRANSCODED.mkv"
+        output.write_text("transcoded data")
+        video: dict[str, object] = {"codec_type": "video"}
+        if nb_frames is not None:
+            video["nb_frames"] = nb_frames
+        if tag_frames is not None:
+            video["tags"] = {"NUMBER_OF_FRAMES": tag_frames}
+        mock_probe.return_value = {
+            "streams": [
+                {"codec_type": "audio", "nb_frames": "999999"},
+                video,
+                {"codec_type": "video", "nb_frames": "1"},
+            ],
+            "format": {} if duration is None else {"duration": duration},
+        }
+        logger = MagicMock()
+        transcoder.logger = logger
+
+        with (
+            patch.object(t_mod, "config", config),
+            patch.object(t_mod, "perf_counter", side_effect=[100.0, 100.0 + elapsed]),
+            patch.object(
+                Transcoder, "_run_ffmpeg", return_value=(TranscodeResult.SUCCESS, 0, "")
+            ) as mock_run,
+        ):
+            result = transcoder.transcode(str(source_file), "good", None)
+
+        assert result.action == "complete"
+        assert not source_file.exists()
+        assert (source_file.parent / output.name).read_text() == "transcoded data"
+        mock_probe.assert_called_once_with(source_file)
+        assert mock_run.call_args.args[3] is mock_probe.return_value
+        logger.info.assert_any_call(
+            "transcode completed",
+            source_filename=source_file.name,
+            destination_filename=output.name,
+            ratio=expected_ratio,
+            fps=expected_fps,
+        )
+
     def test_unknown_profile_skips_without_running(
         self, transcoder: Transcoder, source_file: Path
     ) -> None:
@@ -451,6 +539,23 @@ class TestTranscodeFallback:
 
         assert result.action == "skip"
         mock_run.assert_not_called()
+
+    def test_probe_failure_reports_failure_without_running(
+        self, transcoder: Transcoder, source_file: Path, mock_probe: MagicMock
+    ) -> None:
+        mock_probe.side_effect = FfprobeException("probe failed")
+        config = self._config(self._profile())
+
+        with (
+            patch.object(t_mod, "config", config),
+            patch.object(Transcoder, "_run_ffmpeg") as mock_run,
+        ):
+            result = transcoder.transcode(str(source_file), "good", None)
+
+        assert result.action == "fail"
+        assert result.reason == "ffprobe error"
+        mock_run.assert_not_called()
+        assert source_file.exists()
 
     def test_no_fallback_reports_failure(
         self,
@@ -528,6 +633,8 @@ class TestTranscodeFallback:
     ) -> None:
         log_dir = tmp_path / "logs"
         monkeypatch.setenv("WB_LOG_DIR", str(log_dir))
+        logger = MagicMock()
+        transcoder.logger = logger
         fallback = MagicMock()
         fallback.video_params = "-c:v sw"
         fallback.audio_params = "-c:a copy"
@@ -544,6 +651,7 @@ class TestTranscodeFallback:
                     (TranscodeResult.SUCCESS, 0, ""),
                 ],
             ) as mock_run,
+            patch.object(t_mod, "perf_counter", side_effect=[100.0, 400.0]),
             patch.object(t_mod, "shutil") as mock_shutil,
         ):
             result = transcoder.transcode(str(source_file), "good", None)
@@ -558,6 +666,14 @@ class TestTranscodeFallback:
             log_dir / "transcoder-errors" / "The Movie.log",
         )
         mock_shutil.move.assert_called_once()
+        assert mock_run.call_args_list[0].args[3] is mock_run.call_args_list[1].args[3]
+        logger.info.assert_any_call(
+            "transcode completed",
+            source_filename=source_file.name,
+            destination_filename="The Movie-TRANSCODED.mkv",
+            ratio=12.0,
+            fps=288.0,
+        )
 
     def test_retry_preserves_failure_log(
         self,

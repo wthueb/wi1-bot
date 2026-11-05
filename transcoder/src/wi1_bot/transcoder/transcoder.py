@@ -6,17 +6,18 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from enum import Enum, auto
+from math import isfinite
 from pathlib import Path
+from time import perf_counter
 from typing import Literal
 
 import structlog
 
 from wi1_bot.transcoder import __version__
 from wi1_bot.transcoder.config import config
+from wi1_bot.transcoder.ffprobe import FfprobeException, FfprobeResult, Stream, ffprobe
 from wi1_bot.transcoder.languages import keep_original_language
 from wi1_bot.transcoder.paths import replace_remote_paths
-
-from .ffprobe import FfprobeException, Stream, ffprobe
 
 # https://github.com/Radarr/Radarr/blob/e29be26fc9a5570bdf37a1b9504b3c0162be7715/src/NzbDrone.Core/Parser/Parser.cs#L134
 CLEAN_RELEASE_GROUP_REGEX = re.compile(
@@ -69,7 +70,12 @@ def sanitize_file_stem(stem: str) -> str:
     return stem
 
 
-def build_ffmpeg_command(params: TranscodeParams, transcode_to: Path | str) -> list[str]:
+def build_ffmpeg_command(
+    params: TranscodeParams,
+    transcode_to: Path | str,
+    *,
+    info: FfprobeResult | None = None,
+) -> list[str]:
     command = [
         "ffmpeg",
         "-hide_banner",
@@ -92,7 +98,8 @@ def build_ffmpeg_command(params: TranscodeParams, transcode_to: Path | str) -> l
     if params.languages:
         langs = [lang.strip() for lang in params.languages.split(",")]
 
-    info = ffprobe(params.path)
+    if info is None:
+        info = ffprobe(params.path)
     streams = info["streams"]
 
     command.extend(["-map", "0:v:0"])
@@ -274,7 +281,9 @@ class Transcoder:
         )
 
         try:
-            result, status, last_output = self._run_ffmpeg(params, transcode_to, tmp_log_path)
+            info = ffprobe(path)
+            started = perf_counter()
+            result, status, last_output = self._run_ffmpeg(params, transcode_to, tmp_log_path, info)
             failure_log_path = None
             if result in {TranscodeResult.FAILED, TranscodeResult.RETRY}:
                 failure_log_path = self._save_failure_log(
@@ -298,7 +307,7 @@ class Transcoder:
                 )
 
                 result, status, last_output = self._run_ffmpeg(
-                    fallback_params, transcode_to, tmp_log_path
+                    fallback_params, transcode_to, tmp_log_path, info
                 )
                 if result in {TranscodeResult.FAILED, TranscodeResult.RETRY}:
                     failure_log_path = self._save_failure_log(
@@ -307,6 +316,8 @@ class Transcoder:
         except FfprobeException:
             self.logger.warning("ffprobe failed, will not retry", exc_info=True)
             return JobResult("fail", reason="ffprobe error")
+
+        elapsed = perf_counter() - started
 
         if result is TranscodeResult.SKIP:
             return JobResult("skip")
@@ -334,6 +345,29 @@ class Transcoder:
             transcode_to.unlink(missing_ok=True)
             return JobResult("skip")
 
+        ratio: float | None = None
+        try:
+            duration = float(info["format"].get("duration", ""))
+        except (TypeError, ValueError):
+            pass
+        else:
+            if isfinite(duration) and duration > 0 and elapsed > 0:
+                ratio = duration / elapsed
+
+        fps: float | None = None
+        video = next(
+            (stream for stream in info["streams"] if stream["codec_type"] == "video"), None
+        )
+        if video is not None and elapsed > 0:
+            for value in (video.get("nb_frames"), video.get("tags", {}).get("NUMBER_OF_FRAMES")):
+                try:
+                    frame_count = int(value) if value is not None else 0
+                except ValueError:
+                    continue
+                if frame_count > 0:
+                    fps = frame_count / elapsed
+                    break
+
         new_path = path.parent / transcode_to.name
         shutil.move(transcode_to, new_path)
         path.unlink()
@@ -342,6 +376,8 @@ class Transcoder:
             "transcode completed",
             source_filename=path.name,
             destination_filename=new_path.name,
+            ratio=ratio,
+            fps=fps,
         )
 
         return JobResult("complete", filename=new_path.name)
@@ -368,6 +404,7 @@ class Transcoder:
         params: TranscodeParams,
         transcode_to: Path,
         tmp_log_path: Path,
+        info: FfprobeResult,
     ) -> tuple[TranscodeResult, int, str]:
         """Run ffmpeg for a single attempt and classify the outcome.
 
@@ -376,7 +413,7 @@ class Transcoder:
         """
         path = Path(params.path)
 
-        command = build_ffmpeg_command(params, transcode_to)
+        command = build_ffmpeg_command(params, transcode_to, info=info)
 
         self.logger.debug("running ffmpeg", command=shlex.join(command))
 

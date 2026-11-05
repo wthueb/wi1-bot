@@ -93,6 +93,7 @@ class Stream(TypedDict):
     bit_rate: NotRequired[str]
     duration_ts: NotRequired[int]
     duration: NotRequired[str]
+    nb_frames: NotRequired[str]
 
 
 class FormatTags(TypedDict):
