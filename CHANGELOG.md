@@ -1,5 +1,17 @@
 # Changelog
 
+## [5.0.0](https://github.com/wthueb/wi1-bot/compare/v4.9.0...v5.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* manual interaction required pushover notifications
+
+### Features
+
+* add external_url to arr instance configuration ([86c4418](https://github.com/wthueb/wi1-bot/commit/86c441875213e80e8a0a7849aa9c32b6a566be89))
+* manual interaction required pushover notifications ([77b2098](https://github.com/wthueb/wi1-bot/commit/77b209852b124a752716a74851530a10aaa5207c))
+
 ## [4.9.0](https://github.com/wthueb/wi1-bot/compare/v4.8.0...v4.9.0) (2026-10-01)
 
 
