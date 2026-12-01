@@ -4,6 +4,7 @@ import pytest
 from pydantic import HttpUrl
 
 import wi1_bot.webhook.scripts.serve as serve_mod
+from wi1_bot.arr import ArrConfig
 from wi1_bot.webhook.autobrr import ArrTarget
 from wi1_bot.webhook.config import QueueConfig
 
@@ -52,14 +53,23 @@ def test_queue_worker_lifecycle_follows_configuration(
         worker_cls.assert_not_called()
 
 
-def test_worker_receives_optional_4k_dashboard_urls() -> None:
+@pytest.mark.parametrize("external_url", [None, "https://public.example/proxy/"])
+def test_worker_receives_optional_4k_dashboard_urls(external_url: str | None) -> None:
     queue = QueueConfig.model_validate({"manual_interaction_notifications": {"enabled": True}})
-    radarr4k = serve_mod.config.radarr.model_copy(
-        update={"url": HttpUrl("https://arr.example/radarr4k/")}
-    )
-    sonarr4k = serve_mod.config.sonarr.model_copy(
-        update={"url": HttpUrl("https://arr.example/sonarr4k/")}
-    )
+    instances: dict[str, ArrConfig] = {
+        name: getattr(serve_mod.config, kind).model_copy(
+            update={
+                "url": HttpUrl(f"http://{name}:8989/{name}/"),
+                "external_url": HttpUrl(f"{external_url}{name}/") if external_url else None,
+            }
+        )
+        for name, kind in [
+            ("radarr", "radarr"),
+            ("sonarr", "sonarr"),
+            ("radarr4k", "radarr"),
+            ("sonarr4k", "sonarr"),
+        ]
+    }
     targets = [
         *serve_mod.autobrr_targets,
         ArrTarget("radarr4k", "radarr", serve_mod.autobrr_targets[0].client),
@@ -67,8 +77,10 @@ def test_worker_receives_optional_4k_dashboard_urls() -> None:
     ]
     with (
         patch.object(serve_mod.config.webhook, "queue", queue),
-        patch.object(serve_mod.config, "radarr4k", radarr4k),
-        patch.object(serve_mod.config, "sonarr4k", sonarr4k),
+        patch.object(serve_mod.config, "radarr", instances["radarr"]),
+        patch.object(serve_mod.config, "sonarr", instances["sonarr"]),
+        patch.object(serve_mod.config, "radarr4k", instances["radarr4k"]),
+        patch.object(serve_mod.config, "sonarr4k", instances["sonarr4k"]),
         patch.object(serve_mod, "autobrr_targets", targets),
         patch.object(serve_mod, "setup_logging"),
         patch.object(serve_mod, "get_db_path"),
@@ -78,8 +90,6 @@ def test_worker_receives_optional_4k_dashboard_urls() -> None:
     ):
         serve_mod.main()
     assert worker_cls.call_args.kwargs["dashboard_urls"] == {
-        "radarr": str(serve_mod.config.radarr.url),
-        "sonarr": str(serve_mod.config.sonarr.url),
-        "radarr4k": "https://arr.example/radarr4k/",
-        "sonarr4k": "https://arr.example/sonarr4k/",
+        name: f"{external_url}{name}/" if external_url else f"http://{name}:8989/{name}/"
+        for name in instances
     }

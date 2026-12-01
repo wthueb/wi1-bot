@@ -4,8 +4,10 @@ general:
   log_format: logfmt
 
 radarr:
-  # radarr url you use to get to the dashboard
+  # internal URL for API requests
   url: http://localhost:7878/radarr
+  # optional user-facing URL for notification links; defaults to url
+  # external_url: https://media.example.com/radarr
   # radarr api key (Settings->General->Security->API Key)
   api_key: XXX
   # radarr root folder (absolute path, from Radarr's perspective)
@@ -16,12 +18,16 @@ radarr:
 # optional 4k radarr instance; included in Autobrr's Radarr release fan-out
 radarr4k:
   url: http://localhost:7878/radarr4k
+  # external_url: https://media.example.com/radarr4k
   api_key: XXX
   root_folder: /full/path/movies4k
   instance_name: Radarr4K
 
 sonarr:
+  # internal URL for API requests
   url: http://localhost:8989/sonarr
+  # optional user-facing URL for notification links; defaults to url
+  # external_url: https://media.example.com/sonarr
   api_key: XXX
   root_folder: /full/path/shows
   instance_name: Sonarr
@@ -29,6 +35,7 @@ sonarr:
 # optional 4k sonarr instance; included in Autobrr's Sonarr release fan-out
 sonarr4k:
   url: http://localhost:8989/sonarr4k
+  # external_url: https://media.example.com/sonarr4k
   api_key: XXX
   root_folder: /full/path/shows4k
   instance_name: Sonarr4K

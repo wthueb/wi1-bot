@@ -7,6 +7,30 @@ from pydantic import ValidationError
 from wi1_bot.webhook.config import Config, IMDbPopularListConfig, QueueConfig, WebhookConfig
 
 
+@pytest.mark.parametrize("instance", ["radarr", "sonarr", "radarr4k", "sonarr4k"])
+def test_arr_external_url_yaml_and_environment_precedence(
+    instance: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    base = yaml.safe_load((Path(__file__).parents[2] / "tests" / "config.yaml").read_text())
+    base[instance] = {
+        **base["sonarr"],
+        "url": "http://sonarr:8989/sonarr",
+        "external_url": "https://public.example/sonarr",
+    }
+    config_path.write_text(yaml.safe_dump(base))
+    monkeypatch.setenv("WB_CONFIG_PATH", str(config_path))
+
+    settings = getattr(Config(), instance)
+    assert str(settings.external_url) == "https://public.example/sonarr"
+    assert str(settings.url) == "http://sonarr:8989/sonarr"
+
+    monkeypatch.setenv(f"WB_{instance.upper()}__EXTERNAL_URL", "https://override.example/arr")
+    settings = getattr(Config(), instance)
+    assert str(settings.external_url) == "https://override.example/arr"
+    assert str(settings.url) == "http://sonarr:8989/sonarr"
+
+
 def test_queue_features_are_opt_in_with_sixty_second_default() -> None:
     queue = WebhookConfig().queue
 

@@ -29,6 +29,24 @@ Transcode workers claim leased jobs from the webhook over HTTP and can be scaled
 2. Point Radarr/Sonarr's connect webhook at the webhook service (`http://<host>:9000/`).
 3. `docker compose up -d` (edit `compose.yaml` for the media mount and GPU as needed).
 
+### User-facing Arr links
+
+In the webhook configuration, each `radarr`, `sonarr`, `radarr4k`, or `sonarr4k`
+instance can set an optional `external_url` for notification links. API requests
+always use `url`; links fall back to `url` when `external_url` is omitted or null.
+Include any reverse-proxy path prefix in `external_url`:
+
+```yaml
+sonarr:
+  url: http://sonarr:8989/sonarr
+  external_url: https://media.example.com/sonarr
+  # Keep the existing api_key, root_folder, and instance_name settings.
+```
+
+The equivalent environment override is `WB_SONARR__EXTERNAL_URL` (and likewise for
+the other instances). Compose already mounts the service configuration file, so
+no additional wiring is required when using YAML.
+
 ### Development
 
 1. `git clone https://github.com/wthueb/wi1-bot.git`

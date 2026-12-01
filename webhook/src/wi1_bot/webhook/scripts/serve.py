@@ -26,13 +26,13 @@ def main() -> None:
     queue_config = config.webhook.queue
     if queue_config.cleanup.enabled or queue_config.manual_interaction_notifications.enabled:
         dashboard_urls: dict[TargetName, str] = {
-            "radarr": str(config.radarr.url),
-            "sonarr": str(config.sonarr.url),
+            "radarr": str(config.radarr.external_url or config.radarr.url),
+            "sonarr": str(config.sonarr.external_url or config.sonarr.url),
         }
         if config.radarr4k is not None:
-            dashboard_urls["radarr4k"] = str(config.radarr4k.url)
+            dashboard_urls["radarr4k"] = str(config.radarr4k.external_url or config.radarr4k.url)
         if config.sonarr4k is not None:
-            dashboard_urls["sonarr4k"] = str(config.sonarr4k.url)
+            dashboard_urls["sonarr4k"] = str(config.sonarr4k.external_url or config.sonarr4k.url)
         queue_worker = ArrQueueWorker(
             autobrr_targets,
             queue_config,

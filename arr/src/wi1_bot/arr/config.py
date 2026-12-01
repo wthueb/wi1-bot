@@ -4,7 +4,11 @@ from pydantic import BaseModel, Field, HttpUrl, field_validator
 
 
 class ArrConfig(BaseModel):
-    url: HttpUrl = Field(description="URL to Radarr/Sonarr dashboard")
+    url: HttpUrl = Field(description="Internal URL for Radarr/Sonarr API requests")
+    external_url: HttpUrl | None = Field(
+        default=None,
+        description="User-facing Radarr/Sonarr URL for generated links; defaults to url",
+    )
     api_key: str = Field(min_length=1, description="API key for authentication")
     root_folder: Path = Field(description="Absolute path to root folder (from Arr's perspective)")
     instance_name: str = Field(
