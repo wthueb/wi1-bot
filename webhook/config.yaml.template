@@ -43,21 +43,26 @@ webhook:
   # duration is heartbeat * (missed_heartbeats + 0.5), the extra half-interval leaving
   # room for the last heartbeat to arrive (default 3, i.e. a 420s lease)
   missed_heartbeats: 3
-  queue_cleanup:
-    # opt in to resolving completed downloads that Arr rejects because they are custom
-    # format, quality, or revision downgrades (default false)
-    enabled: false
-    # also clean up manual downloads and unknown origins, for both protocols (default false)
-    manually_added: false
-    # seconds between Radarr/Sonarr queue scans (default 60)
+  queue:
+    # shared interval between Radarr/Sonarr queue scans (default 60)
     poll_interval: 60
+    cleanup:
+      # resolve completed custom-format, quality, or revision downgrades (default false)
+      enabled: false
+      # also clean up manual downloads and unknown origins, for both protocols (default false)
+      manually_added: false
+    manual_interaction_notifications:
+      # notify via pushover for blocked imports not resolved by cleanup (default false)
+      # requires the top-level pushover settings; works independently of cleanup
+      enabled: false
   imdb_popular_list:
     # OriginalLanguage codes in Radarr's IMDb Popular feed; empty includes all
     include_languages: []
     # OriginalLanguage codes to omit; must not overlap include_languages
     exclude_languages: []
 
-# pushover settings, optional (used for transcode failure notifications)
+# pushover settings, optional unless manual interaction notifications are enabled
+# shared by transcode failure and manual interaction notifications
 pushover:
   user_key: XXX
   api_key: XXX

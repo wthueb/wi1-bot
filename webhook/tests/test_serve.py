@@ -1,34 +1,85 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from pydantic import HttpUrl
 
 import wi1_bot.webhook.scripts.serve as serve_mod
-from wi1_bot.webhook.config import QueueCleanupConfig
+from wi1_bot.webhook.autobrr import ArrTarget
+from wi1_bot.webhook.config import QueueConfig
 
 
-@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("cleanup_enabled", [False, True])
+@pytest.mark.parametrize("notifications_enabled", [False, True])
 @pytest.mark.parametrize("manually_added", [False, True])
-def test_cleanup_worker_lifecycle_follows_configuration(
-    enabled: bool, manually_added: bool
+@pytest.mark.parametrize("serve_fails", [False, True])
+def test_queue_worker_lifecycle_follows_configuration(
+    cleanup_enabled: bool, notifications_enabled: bool, manually_added: bool, serve_fails: bool
 ) -> None:
-    cleanup = QueueCleanupConfig(enabled=enabled, poll_interval=5, manually_added=manually_added)
+    queue = QueueConfig.model_validate(
+        {
+            "poll_interval": 5,
+            "cleanup": {"enabled": cleanup_enabled, "manually_added": manually_added},
+            "manual_interaction_notifications": {"enabled": notifications_enabled},
+        }
+    )
     worker = MagicMock()
 
     with (
-        patch.object(serve_mod.config.webhook, "queue_cleanup", cleanup),
+        patch.object(serve_mod.config.webhook, "queue", queue),
         patch.object(serve_mod, "setup_logging"),
         patch.object(serve_mod, "get_db_path"),
         patch.object(serve_mod, "init_db"),
-        patch.object(serve_mod, "ArrQueueCleanupWorker", return_value=worker) as worker_cls,
-        patch.object(serve_mod, "serve"),
+        patch.object(serve_mod, "ArrQueueWorker", return_value=worker) as worker_cls,
+        patch.object(serve_mod, "serve", side_effect=RuntimeError if serve_fails else None),
     ):
-        serve_mod.main()
+        if serve_fails:
+            with pytest.raises(RuntimeError):
+                serve_mod.main()
+        else:
+            serve_mod.main()
 
-    if enabled:
-        worker_cls.assert_called_once_with(
-            serve_mod.autobrr_targets, 5, manually_added=manually_added
-        )
+    if cleanup_enabled or notifications_enabled:
+        worker_cls.assert_called_once()
+        args, kwargs = worker_cls.call_args
+        assert args == (serve_mod.autobrr_targets, queue)
+        assert kwargs["pushover"] is serve_mod.config.pushover
+        for target in serve_mod.autobrr_targets:
+            arr_config = getattr(serve_mod.config, target.name)
+            assert kwargs["dashboard_urls"][target.name] == str(arr_config.url)
         worker.start.assert_called_once_with()
         worker.stop.assert_called_once_with()
     else:
         worker_cls.assert_not_called()
+
+
+def test_worker_receives_optional_4k_dashboard_urls() -> None:
+    queue = QueueConfig.model_validate({"manual_interaction_notifications": {"enabled": True}})
+    radarr4k = serve_mod.config.radarr.model_copy(
+        update={"url": HttpUrl("https://arr.example/radarr4k/")}
+    )
+    sonarr4k = serve_mod.config.sonarr.model_copy(
+        update={"url": HttpUrl("https://arr.example/sonarr4k/")}
+    )
+    targets = [
+        *serve_mod.autobrr_targets,
+        ArrTarget("radarr4k", "radarr", serve_mod.autobrr_targets[0].client),
+        ArrTarget("sonarr4k", "sonarr", serve_mod.autobrr_targets[-1].client),
+    ]
+    with (
+        patch.object(serve_mod.config.webhook, "queue", queue),
+        patch.object(serve_mod.config, "radarr4k", radarr4k),
+        patch.object(serve_mod.config, "sonarr4k", sonarr4k),
+        patch.object(serve_mod, "autobrr_targets", targets),
+        patch.object(serve_mod, "setup_logging"),
+        patch.object(serve_mod, "get_db_path"),
+        patch.object(serve_mod, "init_db"),
+        patch.object(serve_mod, "ArrQueueWorker") as worker_cls,
+        patch.object(serve_mod, "serve"),
+    ):
+        serve_mod.main()
+    assert worker_cls.call_args.kwargs["dashboard_urls"] == {
+        "radarr": str(serve_mod.config.radarr.url),
+        "sonarr": str(serve_mod.config.sonarr.url),
+        "radarr4k": "https://arr.example/radarr4k/",
+        "sonarr4k": "https://arr.example/sonarr4k/",
+    }

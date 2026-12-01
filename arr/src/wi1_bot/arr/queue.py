@@ -30,6 +30,10 @@ class ArrQueueItem(BaseModel):
     )
 
     @property
+    def requires_manual_interaction(self) -> bool:
+        return (self.tracked_download_state or "").casefold() == "importblocked"
+
+    @property
     def is_import_downgrade(self) -> bool:
         if self.status.casefold() != "completed":
             return False

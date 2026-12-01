@@ -4,9 +4,10 @@ from waitress import serve
 from wi1_bot.common import setup_logging
 from wi1_bot.webhook import __version__
 from wi1_bot.webhook.app import app, autobrr_targets
+from wi1_bot.webhook.autobrr import TargetName
 from wi1_bot.webhook.config import config
 from wi1_bot.webhook.db import get_db_path, init_db
-from wi1_bot.webhook.queue_cleanup import ArrQueueCleanupWorker
+from wi1_bot.webhook.queue_worker import ArrQueueWorker
 
 
 def main() -> None:
@@ -21,26 +22,38 @@ def main() -> None:
     init_db()
     logger.info("database initialized and migrations complete")
 
-    cleanup_worker: ArrQueueCleanupWorker | None = None
-    if config.webhook.queue_cleanup.enabled:
-        cleanup_worker = ArrQueueCleanupWorker(
+    queue_worker: ArrQueueWorker | None = None
+    queue_config = config.webhook.queue
+    if queue_config.cleanup.enabled or queue_config.manual_interaction_notifications.enabled:
+        dashboard_urls: dict[TargetName, str] = {
+            "radarr": str(config.radarr.url),
+            "sonarr": str(config.sonarr.url),
+        }
+        if config.radarr4k is not None:
+            dashboard_urls["radarr4k"] = str(config.radarr4k.url)
+        if config.sonarr4k is not None:
+            dashboard_urls["sonarr4k"] = str(config.sonarr4k.url)
+        queue_worker = ArrQueueWorker(
             autobrr_targets,
-            config.webhook.queue_cleanup.poll_interval,
-            manually_added=config.webhook.queue_cleanup.manually_added,
+            queue_config,
+            dashboard_urls=dashboard_urls,
+            pushover=config.pushover,
         )
-        cleanup_worker.start()
+        queue_worker.start()
         logger.info(
-            "arr queue cleanup worker started",
-            poll_interval=config.webhook.queue_cleanup.poll_interval,
-            manually_added=config.webhook.queue_cleanup.manually_added,
+            "arr queue worker started",
+            poll_interval=queue_config.poll_interval,
+            cleanup_enabled=queue_config.cleanup.enabled,
+            manually_added=queue_config.cleanup.manually_added,
+            notifications_enabled=queue_config.manual_interaction_notifications.enabled,
         )
 
     try:
         logger.info("starting webhook and job API", port=config.webhook.port)
         serve(app, host="0.0.0.0", port=config.webhook.port)
     finally:
-        if cleanup_worker is not None:
-            cleanup_worker.stop()
+        if queue_worker is not None:
+            queue_worker.stop()
 
 
 if __name__ == "__main__":

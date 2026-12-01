@@ -1,26 +1,30 @@
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
-from wi1_bot.webhook.config import Config, IMDbPopularListConfig, QueueCleanupConfig, WebhookConfig
+from wi1_bot.webhook.config import Config, IMDbPopularListConfig, QueueConfig, WebhookConfig
 
 
-def test_queue_cleanup_is_opt_in_with_sixty_second_default() -> None:
-    cleanup = WebhookConfig().queue_cleanup
+def test_queue_features_are_opt_in_with_sixty_second_default() -> None:
+    queue = WebhookConfig().queue
 
-    assert cleanup.enabled is False
-    assert cleanup.manually_added is False
-    assert cleanup.poll_interval == 60
+    assert queue.cleanup.enabled is False
+    assert queue.cleanup.manually_added is False
+    assert queue.manual_interaction_notifications.enabled is False
+    assert queue.poll_interval == 60
 
 
 @pytest.mark.parametrize("manually_added", [False, True])
 def test_queue_cleanup_accepts_enabled_custom_interval(manually_added: bool) -> None:
-    cleanup = QueueCleanupConfig(enabled=True, poll_interval=5, manually_added=manually_added)
+    queue = QueueConfig.model_validate(
+        {"poll_interval": 5, "cleanup": {"enabled": True, "manually_added": manually_added}}
+    )
 
-    assert cleanup.enabled is True
-    assert cleanup.manually_added is manually_added
-    assert cleanup.poll_interval == 5
+    assert queue.cleanup.enabled is True
+    assert queue.cleanup.manually_added is manually_added
+    assert queue.poll_interval == 5
 
 
 @pytest.mark.parametrize("manually_added", [False, True])
@@ -28,15 +32,18 @@ def test_queue_cleanup_supports_nested_environment_overrides(
     monkeypatch: pytest.MonkeyPatch,
     manually_added: bool,
 ) -> None:
-    monkeypatch.setenv("WB_WEBHOOK__QUEUE_CLEANUP__ENABLED", "true")
-    monkeypatch.setenv("WB_WEBHOOK__QUEUE_CLEANUP__POLL_INTERVAL", "12.5")
-    monkeypatch.setenv("WB_WEBHOOK__QUEUE_CLEANUP__MANUALLY_ADDED", str(manually_added).lower())
+    monkeypatch.setenv("WB_WEBHOOK__QUEUE__CLEANUP__ENABLED", "true")
+    monkeypatch.setenv("WB_WEBHOOK__QUEUE__POLL_INTERVAL", "12.5")
+    monkeypatch.setenv("WB_WEBHOOK__QUEUE__CLEANUP__MANUALLY_ADDED", str(manually_added).lower())
+    monkeypatch.setenv("WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__ENABLED", "true")
+    monkeypatch.setenv("WB_PUSHOVER", '{"user_key":"user","api_key":"api","devices":"phone"}')
 
-    cleanup = Config().webhook.queue_cleanup
+    queue = Config().webhook.queue
 
-    assert cleanup.enabled is True
-    assert cleanup.manually_added is manually_added
-    assert cleanup.poll_interval == 12.5
+    assert queue.cleanup.enabled is True
+    assert queue.cleanup.manually_added is manually_added
+    assert queue.manual_interaction_notifications.enabled is True
+    assert queue.poll_interval == 12.5
 
 
 @pytest.mark.parametrize("manually_added", [False, True])
@@ -48,22 +55,105 @@ def test_queue_cleanup_loads_yaml_with_environment_precedence(
     config_path.write_text(
         base_config
         + "\nwebhook:\n"
-        + "  queue_cleanup:\n"
-        + f"    manually_added: {str(manually_added).lower()}\n"
+        + "  queue:\n"
+        + "    cleanup:\n"
+        + f"      manually_added: {str(manually_added).lower()}\n"
     )
     monkeypatch.setenv("WB_CONFIG_PATH", str(config_path))
-    monkeypatch.delenv("WB_WEBHOOK__QUEUE_CLEANUP__MANUALLY_ADDED", raising=False)
+    monkeypatch.delenv("WB_WEBHOOK__QUEUE__CLEANUP__MANUALLY_ADDED", raising=False)
 
-    assert Config().webhook.queue_cleanup.manually_added is manually_added
+    assert Config().webhook.queue.cleanup.manually_added is manually_added
 
-    monkeypatch.setenv("WB_WEBHOOK__QUEUE_CLEANUP__MANUALLY_ADDED", str(not manually_added).lower())
-    assert Config().webhook.queue_cleanup.manually_added is not manually_added
+    monkeypatch.setenv(
+        "WB_WEBHOOK__QUEUE__CLEANUP__MANUALLY_ADDED", str(not manually_added).lower()
+    )
+    assert Config().webhook.queue.cleanup.manually_added is not manually_added
 
 
 @pytest.mark.parametrize("poll_interval", [0, -1])
 def test_queue_cleanup_rejects_non_positive_interval(poll_interval: float) -> None:
     with pytest.raises(ValidationError):
-        QueueCleanupConfig(poll_interval=poll_interval)
+        QueueConfig(poll_interval=poll_interval)
+
+
+@pytest.mark.parametrize("field", ["queue_cleanup", "unknown_option"])
+@pytest.mark.parametrize("value", [{}, {"enabled": False}, {"enabled": True}])
+def test_unknown_webhook_yaml_fields_are_rejected(
+    field: str, value: dict[str, bool], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    base = (Path(__file__).parents[2] / "tests" / "config.yaml").read_text()
+    config_path.write_text(base + "\n" + yaml.safe_dump({"webhook": {field: value}}))
+    monkeypatch.setenv("WB_CONFIG_PATH", str(config_path))
+    with pytest.raises(ValidationError) as exc:
+        Config()
+    error = exc.value.errors()[0]
+    assert error["loc"] == ("webhook", field)
+    assert error["type"] == "extra_forbidden"
+    assert error["msg"] == "Extra inputs are not permitted"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "field"),
+    [
+        ("WB_WEBHOOK__QUEUE_CLEANUP", "{}", "queue_cleanup"),
+        ("WB_WEBHOOK__QUEUE_CLEANUP__ENABLED", "false", "queue_cleanup"),
+        ("wb_webhook__queue_cleanup__poll_interval", "60", "queue_cleanup"),
+        ("WB_WEBHOOK__UNKNOWN_OPTION", "false", "unknown_option"),
+    ],
+)
+def test_unknown_webhook_environment_fields_are_rejected(
+    key: str, value: str, field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(key, value)
+    with pytest.raises(ValidationError) as exc:
+        Config()
+    error = exc.value.errors()[0]
+    assert error["loc"] == ("webhook", field)
+    assert error["type"] == "extra_forbidden"
+    assert error["msg"] == "Extra inputs are not permitted"
+
+
+def test_notification_yaml_and_environment_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    base = (Path(__file__).parents[2] / "tests" / "config.yaml").read_text()
+    config_path.write_text(
+        base
+        + yaml.safe_dump(
+            {
+                "pushover": {"api_key": "api", "user_key": "user", "devices": "phone,tablet"},
+                "webhook": {
+                    "queue": {
+                        "poll_interval": 12.5,
+                        "cleanup": {"enabled": False},
+                        "manual_interaction_notifications": {"enabled": True},
+                    }
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("WB_CONFIG_PATH", str(config_path))
+    settings = Config()
+    assert settings.webhook.queue.manual_interaction_notifications.enabled is True
+    assert settings.webhook.queue.cleanup.enabled is False
+    assert settings.webhook.queue.poll_interval == 12.5
+    assert settings.pushover is not None
+    assert settings.pushover.devices == "phone,tablet"
+
+    monkeypatch.setenv("WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__ENABLED", "false")
+    monkeypatch.setenv("WB_WEBHOOK__QUEUE__POLL_INTERVAL", "30")
+    settings = Config()
+    assert settings.webhook.queue.manual_interaction_notifications.enabled is False
+    assert settings.webhook.queue.poll_interval == 30
+
+
+def test_notifications_require_pushover(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__ENABLED", "true")
+    monkeypatch.setenv("WB_PUSHOVER", "null")
+    with pytest.raises(ValidationError, match="pushover configuration is required"):
+        Config()
 
 
 def test_imdb_popular_list_defaults_to_all_languages() -> None:

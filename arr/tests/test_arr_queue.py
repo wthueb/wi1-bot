@@ -186,6 +186,22 @@ def test_get_queue_items_recognizes_revision_downgrades(
     assert items[0].is_import_downgrade
 
 
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        ("importBlocked", True),
+        ("IMPORTBLOCKED", True),
+        ("importPending", False),
+        ("importing", False),
+        ("downloading", False),
+        (None, False),
+    ],
+)
+def test_manual_interaction_matches_arr_blocked_state(state: str | None, expected: bool) -> None:
+    item = ArrQueueItem.model_validate(_item(trackedDownloadState=state))
+    assert item.requires_manual_interaction is expected
+
+
 def test_custom_format_after_rename_message_matches() -> None:
     item = ArrQueueItem.model_validate(
         _item(

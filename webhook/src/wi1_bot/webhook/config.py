@@ -1,7 +1,7 @@
 import re
 from typing import Literal, Self
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from wi1_bot.arr import ArrConfig
 from wi1_bot.common import PushoverConfig
@@ -23,10 +23,17 @@ class QueueCleanupConfig(BaseModel):
         default=False,
         description="Whether to also clean up manually added downloads and unknown origins",
     )
-    poll_interval: float = Field(
-        default=60,
-        gt=0,
-        description="Seconds between Arr download queue cleanup scans",
+
+
+class ManualInteractionNotificationsConfig(BaseModel):
+    enabled: bool = False
+
+
+class QueueConfig(BaseModel):
+    poll_interval: float = Field(default=60, gt=0, description="Seconds between Arr queue scans")
+    cleanup: QueueCleanupConfig = Field(default_factory=QueueCleanupConfig)
+    manual_interaction_notifications: ManualInteractionNotificationsConfig = Field(
+        default_factory=ManualInteractionNotificationsConfig
     )
 
 
@@ -50,6 +57,8 @@ class IMDbPopularListConfig(BaseModel):
 
 
 class WebhookConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     port: int = Field(default=9000, gt=0, description="Port for the webhook/job API")
     heartbeat: float = Field(
         default=120,
@@ -67,7 +76,7 @@ class WebhookConfig(BaseModel):
             " reclaim it; the lease is heartbeat * (missed_heartbeats + 0.5) seconds"
         ),
     )
-    queue_cleanup: QueueCleanupConfig = Field(default_factory=QueueCleanupConfig)
+    queue: QueueConfig = Field(default_factory=QueueConfig)
     imdb_popular_list: IMDbPopularListConfig = Field(default_factory=IMDbPopularListConfig)
 
     @property
@@ -85,6 +94,14 @@ class Config(BaseServiceConfig):
     sonarr4k: ArrConfig | None = None
     pushover: PushoverConfig | None = None
     webhook: WebhookConfig = Field(default_factory=WebhookConfig)
+
+    @model_validator(mode="after")
+    def require_notification_credentials(self) -> Self:
+        if self.webhook.queue.manual_interaction_notifications.enabled and self.pushover is None:
+            raise ValueError(
+                "pushover configuration is required for manual interaction notifications"
+            )
+        return self
 
 
 config = Config()  # type: ignore[call-arg]

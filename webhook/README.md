@@ -53,10 +53,13 @@ Enable the worker in `webhook/config.yaml`:
 
 ```yaml
 webhook:
-  queue_cleanup:
-    enabled: true
-    manually_added: false
+  queue:
     poll_interval: 60
+    cleanup:
+      enabled: true
+      manually_added: false
+    manual_interaction_notifications:
+      enabled: false
 ```
 
 By default, cleanup protects downloads added directly to the download client and explicit
@@ -68,7 +71,7 @@ sources, and history lookup failures are also protected and left for manual revi
 
 Set `manually_added: true` to bypass the origin check and clean up qualifying downgrades
 regardless of origin, restoring the previous behavior. The environment override is
-`WB_WEBHOOK__QUEUE_CLEANUP__MANUALLY_ADDED`.
+`WB_WEBHOOK__QUEUE__CLEANUP__MANUALLY_ADDED`.
 
 Origin detection relies on what Arr records, not filenames, indexer names, or download
 client names. It cannot distinguish a direct client re-add with an ID already associated
@@ -80,6 +83,40 @@ in the download client so it can satisfy seed requirements. For usenet, cleanup 
 the item from both Arr and the download client, including its downloaded content. Neither
 action blocklists the release or starts a replacement search. Other import warnings are
 left for manual review.
+
+## Manual-interaction Pushover notifications
+
+Enable `webhook.queue.manual_interaction_notifications.enabled` to notify when an Arr
+queue item enters `importBlocked`, matching Arr's native manual-interaction event.
+Pending imports and unrelated download warnings/errors do not trigger notifications.
+Notifications and cleanup are independently configurable and both default to disabled.
+One worker polls all configured Arr instances immediately at startup, then every
+`webhook.queue.poll_interval` seconds (default 60). Both features use the same complete
+queue read; notification checks make no additional Arr requests.
+
+Notifications require the existing top-level `pushover` settings (`api_key`, `user_key`,
+and `devices`); missing settings fail startup when notifications are enabled. The title
+identifies `radarr`, `radarr4k`, `sonarr`, or `sonarr4k`. The body includes the release
+and Arr's rejection reasons, and a clickable supplementary URL opens that instance's
+`/activity/queue` page, preserving any configured URL base path. Long bodies are
+truncated to Pushover's 1,024-character limit. Use dashboard URLs reachable from your
+notification devices.
+
+Cleanup runs first. Successfully ignored/removed items, including already-resolved
+items, do not notify. Blocked items skipped by cleanup or left unresolved after cleanup
+errors remain eligible. Successfully accepted notifications are remembered in memory
+per instance and queue-item ID, so repeated scans and changed rejection reasons do not
+send duplicates. A successful queue scan showing the item absent or no longer blocked
+resets this state, allowing another notification for a later blocked episode. Failed
+queue scans do not reset it; webhook restarts do.
+
+Failed Pushover sends are retried on subsequent scans while the item remains eligible,
+with a 10-second request timeout. A timeout after Pushover accepts a message can cause
+a duplicate on retry; exactly-once delivery is not guaranteed.
+
+Environment overrides include `WB_WEBHOOK__QUEUE__POLL_INTERVAL`,
+`WB_WEBHOOK__QUEUE__CLEANUP__ENABLED`, and
+`WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__ENABLED`.
 
 ## Autobrr Arr façade
 

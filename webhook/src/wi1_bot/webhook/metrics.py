@@ -35,6 +35,16 @@ EVENTS = Counter(
     ["event_type", "source", "outcome"],
 )
 
+QUEUE_POLLS = Counter(
+    "wi1_bot_webhook_queue_polls_total",
+    "Shared Arr download queue polls.",
+    ["target", "outcome"],
+)
+QUEUE_NOTIFICATIONS = Counter(
+    "wi1_bot_webhook_queue_notifications_total",
+    "Arr manual interaction notification outcomes.",
+    ["target", "outcome"],
+)
 QUEUE_CLEANUP_POLLS = Counter(
     "wi1_bot_webhook_queue_cleanup_polls_total",
     "Arr download queue cleanup polls.",

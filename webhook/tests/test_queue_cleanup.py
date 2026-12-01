@@ -7,7 +7,17 @@ from prometheus_client import REGISTRY
 
 from wi1_bot.arr import ArrQueueItem, ArrQueueItemNotFound, Radarr, ReleaseProtocol, Sonarr
 from wi1_bot.webhook.autobrr import ArrTarget, TargetName
-from wi1_bot.webhook.queue_cleanup import ArrQueueCleanupWorker
+from wi1_bot.webhook.config import QueueConfig
+from wi1_bot.webhook.queue_worker import ArrQueueWorker
+
+
+def _worker(
+    targets: list[ArrTarget], poll_interval: float = 60, *, manually_added: bool = False
+) -> ArrQueueWorker:
+    config = QueueConfig(poll_interval=poll_interval)
+    config.cleanup.enabled = True
+    config.cleanup.manually_added = manually_added
+    return ArrQueueWorker(targets, config)
 
 
 def _target(name: str = "radarr") -> tuple[ArrTarget, MagicMock]:
@@ -81,7 +91,7 @@ def test_cleanup_uses_protocol_specific_removal_policy(
     labels = {"target": target_name, "protocol": protocol, "outcome": outcome}
     before = _sample("wi1_bot_webhook_queue_cleanup_items_total", labels)
 
-    ArrQueueCleanupWorker([target], poll_interval=60).run_once()
+    _worker([target]).run_once()
 
     client.remove_queue_item.assert_called_once_with(7, remove_from_client=remove_from_client)
     assert _sample("wi1_bot_webhook_queue_cleanup_items_total", labels) == before + 1
@@ -91,7 +101,7 @@ def test_cleanup_preserves_unrelated_manual_interaction_items() -> None:
     target, client = _target()
     client.get_queue_items.return_value = [_item(message="Not enough free space")]
 
-    ArrQueueCleanupWorker([target], poll_interval=60).run_once()
+    _worker([target]).run_once()
 
     client.remove_queue_item.assert_not_called()
     client.get_download_origin.assert_not_called()
@@ -109,7 +119,7 @@ def test_cleanup_preserves_protected_origins(
     labels = {"target": target_name, "protocol": protocol, "outcome": f"skipped_{origin}"}
     before = _sample("wi1_bot_webhook_queue_cleanup_items_total", labels)
 
-    ArrQueueCleanupWorker([target], poll_interval=60).run_once()
+    _worker([target]).run_once()
 
     client.remove_queue_item.assert_not_called()
     client.get_download_origin.assert_called_once_with("download-7")
@@ -128,7 +138,7 @@ def test_manual_override_bypasses_origin_check(
     ]
     client.get_download_origin.side_effect = RuntimeError("must not be called")
 
-    ArrQueueCleanupWorker([target], poll_interval=60, manually_added=True).run_once()
+    _worker([target], manually_added=True).run_once()
 
     client.remove_queue_item.assert_called_once_with(7, remove_from_client=protocol == "usenet")
     client.get_download_origin.assert_not_called()
@@ -146,7 +156,7 @@ def test_missing_download_id_is_protected(
     labels = {"target": "radarr", "protocol": protocol, "outcome": "skipped_unknown"}
     before = _sample("wi1_bot_webhook_queue_cleanup_items_total", labels)
 
-    ArrQueueCleanupWorker([target], poll_interval=60).run_once()
+    _worker([target]).run_once()
 
     client.remove_queue_item.assert_not_called()
     client.get_download_origin.assert_not_called()
@@ -165,7 +175,7 @@ def test_origin_failure_is_cached_and_isolated(protocol: ReleaseProtocol) -> Non
     labels = {"target": "radarr", "protocol": protocol, "outcome": "origin_error"}
     before = _sample("wi1_bot_webhook_queue_cleanup_items_total", labels)
 
-    ArrQueueCleanupWorker([target], poll_interval=60).run_once()
+    _worker([target]).run_once()
 
     assert client.get_download_origin.call_count == 2
     client.remove_queue_item.assert_called_once_with(3, remove_from_client=protocol == "usenet")
@@ -180,7 +190,7 @@ def test_origin_cache_is_refreshed_between_scans(origin: str) -> None:
         _item().model_copy(update={"id": 2}),
     ]
     client.get_download_origin.side_effect = [origin, "automatic"]
-    worker = ArrQueueCleanupWorker([target], poll_interval=60)
+    worker = _worker([target])
 
     worker.run_once()
     assert client.get_download_origin.call_count == 1
@@ -199,7 +209,7 @@ def test_origin_cache_is_scoped_to_target() -> None:
     automatic_client.get_queue_items.return_value = [_item()]
     protected_client.get_download_origin.return_value = "manual"
 
-    ArrQueueCleanupWorker([protected_target, automatic_target], poll_interval=60).run_once()
+    _worker([protected_target, automatic_target]).run_once()
 
     protected_client.remove_queue_item.assert_not_called()
     automatic_client.get_download_origin.assert_called_once_with("download-7")
@@ -210,7 +220,7 @@ def test_cleanup_removes_pending_custom_format_downgrade() -> None:
     target, client = _target("sonarr")
     client.get_queue_items.return_value = [_item(tracked_download_state="importPending")]
 
-    ArrQueueCleanupWorker([target], poll_interval=60).run_once()
+    _worker([target]).run_once()
 
     client.remove_queue_item.assert_called_once_with(7, remove_from_client=True)
 
@@ -227,7 +237,7 @@ def test_cleanup_isolates_item_failures_and_not_found_races() -> None:
         None,
     ]
 
-    ArrQueueCleanupWorker([target], poll_interval=60).run_once()
+    _worker([target]).run_once()
 
     assert client.remove_queue_item.call_count == 3
     client.remove_queue_item.assert_any_call(3, remove_from_client=True)
@@ -239,7 +249,7 @@ def test_cleanup_isolates_target_poll_failures() -> None:
     failed_client.get_queue_items.side_effect = RuntimeError("unavailable")
     healthy_client.get_queue_items.return_value = [_item()]
 
-    ArrQueueCleanupWorker([failed_target, healthy_target], poll_interval=60).run_once()
+    _worker([failed_target, healthy_target]).run_once()
 
     healthy_client.remove_queue_item.assert_called_once_with(7, remove_from_client=True)
 
@@ -248,7 +258,7 @@ def test_worker_scans_immediately_and_stops_cleanly() -> None:
     target, client = _target()
     scanned = Event()
     client.get_queue_items.side_effect = lambda: scanned.set() or []
-    worker = ArrQueueCleanupWorker([target], poll_interval=3600)
+    worker = _worker([target], poll_interval=3600)
 
     worker.start()
     assert scanned.wait(timeout=2)
