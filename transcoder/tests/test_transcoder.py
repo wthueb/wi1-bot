@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -401,6 +402,35 @@ def test_file_stem_sanitization() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("status", "last_line", "expected"),
+    [(0, "finished", TranscodeResult.SUCCESS), (1, "Error encoding video", TranscodeResult.FAILED)],
+)
+def test_run_ffmpeg_handles_invalid_utf8_output(
+    tmp_path: Path,
+    status: int,
+    last_line: str,
+    expected: TranscodeResult,
+) -> None:
+    output = b"Metadata: caf\xc3\xa9 \xeb!\r" + last_line.encode("ascii") + b"\n"
+    command = [
+        sys.executable,
+        "-c",
+        f"import sys; sys.stderr.buffer.write({output!r}); sys.exit({status})",
+    ]
+    log_path = tmp_path / "ffmpeg.log"
+    params = TranscodeParams(path=str(tmp_path / "input.mkv"))
+
+    with patch.object(t_mod, "build_ffmpeg_command", return_value=command):
+        result = Transcoder()._run_ffmpeg(params, tmp_path / "output.mkv", log_path, MagicMock())
+
+    assert result == (expected, status, last_line)
+    assert log_path.read_text(encoding="utf-8").splitlines()[1:] == [
+        "Metadata: café \ufffd!",
+        last_line,
+    ]
+
+
 class TestTranscodeFallback:
     @pytest.fixture(autouse=True)
     def mock_probe(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
@@ -557,31 +587,41 @@ class TestTranscodeFallback:
         mock_run.assert_not_called()
         assert source_file.exists()
 
+    @pytest.mark.parametrize(
+        ("status", "last_output"),
+        [
+            (1, "boom"),
+            (1, "Exiting normally, received signal 15."),
+            (255, "Unexpected ffmpeg failure"),
+            (255, "Exiting normally, received signal 2."),
+        ],
+    )
     def test_no_fallback_reports_failure(
         self,
         transcoder: Transcoder,
         source_file: Path,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
+        status: int,
+        last_output: str,
     ) -> None:
-        monkeypatch.setenv("WB_LOG_DIR", str(tmp_path / "logs"))
+        log_dir = tmp_path / "logs"
+        monkeypatch.setenv("WB_LOG_DIR", str(log_dir))
         config = self._config(self._profile(fallback=None))
+        config.worker.tmp_dir = tmp_path / "transcode"
+        command = [sys.executable, "-c", f"print({last_output!r}); raise SystemExit({status})"]
 
         with (
             patch.object(t_mod, "config", config),
-            patch.object(
-                Transcoder, "_run_ffmpeg", return_value=(TranscodeResult.FAILED, 1, "boom")
-            ) as mock_run,
-            patch.object(t_mod, "shutil") as mock_shutil,
+            patch.object(t_mod, "build_ffmpeg_command", return_value=command) as mock_build,
         ):
             result = transcoder.transcode(str(source_file), "good", None)
 
-        # no fallback defined, so only one attempt; the failure is reported so the
-        # webhook can notify (log copied to transcoder-errors)
         assert result.action == "fail"
-        assert result.log_tail == "boom"
-        mock_run.assert_called_once()
-        mock_shutil.copy.assert_called_once()
+        assert result.log_tail == last_output
+        mock_build.assert_called_once()
+        failure_log = log_dir / "transcoder-errors" / "The Movie.log"
+        assert failure_log.read_text(encoding="utf-8").splitlines()[-1] == last_output
 
     def test_fallback_retries_then_reports_failure(
         self,
@@ -675,7 +715,61 @@ class TestTranscodeFallback:
             fps=288.0,
         )
 
-    def test_retry_preserves_failure_log(
+    @pytest.mark.parametrize(
+        ("status", "output", "reason"),
+        [
+            (15, "encoding interrupted", "encoding interrupted"),
+            (-15, "", "transcode interrupted"),
+            (255, "Exiting normally, received signal 15.", "Exiting normally, received signal 15."),
+            (
+                255,
+                "Exiting normally, received signal 15.\nExiting with exit code 255",
+                "Exiting normally, received signal 15.",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("fallback_attempt", [False, True])
+    def test_interrupted_attempt_retries_without_archiving_log(
+        self,
+        source_file: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        status: int,
+        output: str,
+        reason: str,
+        fallback_attempt: bool,
+    ) -> None:
+        error_dir = tmp_path / "logs" / "transcoder-errors"
+        monkeypatch.setenv("WB_LOG_DIR", str(error_dir.parent))
+        config = self._config(self._profile(fallback=self._profile()))
+        config.worker.tmp_dir = tmp_path / "transcode"
+        script = (
+            "import signal; signal.raise_signal(signal.SIGTERM)"
+            if status < 0
+            else f"import sys; print({output!r}, file=sys.stderr); sys.exit({status})"
+        )
+        scripts = ["print('encoder failed'); raise SystemExit(1)"] if fallback_attempt else []
+        scripts.append(script)
+        commands = [[sys.executable, "-c", script] for script in scripts]
+
+        with (
+            patch.object(t_mod, "config", config),
+            patch.object(t_mod, "build_ffmpeg_command", side_effect=commands),
+        ):
+            result = Transcoder().transcode(str(source_file), "good", None)
+
+        assert result.action == "retry"
+        assert result.reason == reason
+        assert source_file.exists()
+        assert (config.worker.tmp_dir / "wi1_bot.transcoder.log").exists()
+        if fallback_attempt:
+            primary_log = error_dir / "The Movie.log"
+            assert list(error_dir.iterdir()) == [primary_log]
+            assert primary_log.read_text(encoding="utf-8").splitlines()[-1] == "encoder failed"
+        else:
+            assert not error_dir.exists()
+
+    def test_missing_shared_object_retry_preserves_failure_log(
         self,
         transcoder: Transcoder,
         source_file: Path,
@@ -692,7 +786,7 @@ class TestTranscodeFallback:
             patch.object(
                 Transcoder,
                 "_run_ffmpeg",
-                return_value=(TranscodeResult.RETRY, 255, "received signal 15"),
+                return_value=(TranscodeResult.RETRY, 127, "cannot open shared object file"),
             ),
             patch.object(t_mod, "shutil") as mock_shutil,
         ):

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from math import isfinite
 from pathlib import Path
+from signal import SIGTERM
 from time import perf_counter
 from typing import Literal
 
@@ -34,6 +35,7 @@ class TranscodeResult(Enum):
     SUCCESS = auto()  # ffmpeg succeeded, move the transcoded file into place
     SKIP = auto()  # handled failure, drop the job
     RETRY = auto()  # handled failure, requeue to try again later
+    INTERRUPTED = auto()
     FAILED = auto()  # unhandled failure, eligible for a fallback attempt
 
 
@@ -322,7 +324,7 @@ class Transcoder:
         if result is TranscodeResult.SKIP:
             return JobResult("skip")
 
-        if result is TranscodeResult.RETRY:
+        if result in {TranscodeResult.RETRY, TranscodeResult.INTERRUPTED}:
             return JobResult("retry", reason=last_output or "transcode interrupted")
 
         if result is TranscodeResult.FAILED:
@@ -409,7 +411,7 @@ class Transcoder:
         """Run ffmpeg for a single attempt and classify the outcome.
 
         Writes the ffmpeg output to ``tmp_log_path`` (overwriting any previous
-        attempt's log) and returns the outcome, exit status and last output line.
+        attempt's log) and returns the outcome, exit status and diagnostic line.
         """
         path = Path(params.path)
 
@@ -417,21 +419,26 @@ class Transcoder:
 
         self.logger.debug("running ffmpeg", command=shlex.join(command))
 
+        sigterm_message = f"Exiting normally, received signal {SIGTERM:d}."
+        received_sigterm = False
         with subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
         ) as proc:
             last_output = ""
 
-            with open(tmp_log_path, "w") as ffmpeg_log_file:
+            with open(tmp_log_path, "w", encoding="utf-8") as ffmpeg_log_file:
                 ffmpeg_log_file.write(f"ffmpeg command: {shlex.join(command)}\n")
                 assert proc.stdout is not None
                 for line in proc.stdout:
                     ffmpeg_log_file.write(line)
                     last_output = line.strip()
+                    if last_output == sigterm_message:
+                        received_sigterm = True
 
             status = proc.wait()
 
@@ -443,6 +450,15 @@ class Transcoder:
         except Exception:
             self.logger.debug("failed to delete transcoded file", path=str(transcode_to))
 
+        handled_sigterm = status == 255 and received_sigterm
+        if status in {SIGTERM, -SIGTERM} or handled_sigterm:
+            self.logger.info("transcode interrupted by signal; will retry", path=str(path))
+            return (
+                TranscodeResult.INTERRUPTED,
+                status,
+                sigterm_message if handled_sigterm else last_output,
+            )
+
         if "Error opening input files" in last_output or "No such file or directory" in last_output:
             self.logger.info("skipping transcode because file does not exist", path=str(path))
             return TranscodeResult.SKIP, status, last_output
@@ -450,10 +466,6 @@ class Transcoder:
         if "File name too long" in last_output:
             self.logger.info("skipping transcode because file name is too long", path=str(path))
             return TranscodeResult.SKIP, status, last_output
-
-        if "received signal 15" in last_output:
-            self.logger.info("transcode interrupted by signal; will retry", path=str(path))
-            return TranscodeResult.RETRY, status, last_output
 
         if "cannot open shared object file" in last_output:
             self.logger.error("ffmpeg error: missing shared object file, will retry")
