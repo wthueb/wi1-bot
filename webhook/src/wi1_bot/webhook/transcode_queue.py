@@ -2,6 +2,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -20,6 +21,8 @@ from wi1_bot.webhook.models import TranscodeItem
 __all__ = ["TranscodeItem", "TranscodeQueue", "queue"]
 
 MAX_ATTEMPTS = 3
+
+logger = structlog.get_logger(__name__)
 
 
 def _utcnow() -> datetime:
@@ -84,6 +87,7 @@ class TranscodeQueue:
                 return None
 
             previous_status = item.status
+            previous_worker_id = item.worker_id
             previous_status_changed_at = item.status_changed_at
             if previous_status == "queued":
                 claim_kind = "initial" if item.attempts == 0 else "retry"
@@ -105,6 +109,12 @@ class TranscodeQueue:
                     elapsed_seconds(previous_status_changed_at, now)
                 )
             else:
+                logger.warning(
+                    "transcode job lease expired; job reclaimed",
+                    job_id=item.id,
+                    previous_worker_id=previous_worker_id,
+                    worker_id=worker_id,
+                )
                 JOB_ATTEMPTS.labels(outcome="lease_expired").inc()
                 JOB_ATTEMPT_DURATION.labels(outcome="lease_expired").observe(
                     elapsed_seconds(previous_status_changed_at, now)

@@ -2,6 +2,7 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy.orm import Session
+from structlog.testing import capture_logs
 
 from wi1_bot.webhook.config import config
 from wi1_bot.webhook.db import get_engine
@@ -109,10 +110,13 @@ def test_fail_retry_drops_after_max_attempts(queue: TranscodeQueue) -> None:
     assert queue.size == 0
 
 
-def test_expired_lease_is_reclaimed(queue: TranscodeQueue) -> None:
+def test_expired_lease_is_reclaimed_with_warning(queue: TranscodeQueue) -> None:
     queue.add("/movies/a.mkv", "good")
-    item = queue.claim("worker-1")
-    assert item is not None
+    with capture_logs() as logs:
+        item = queue.claim("worker-1")
+        assert item is not None
+        assert queue.claim("worker-2") is None
+    assert not logs
 
     # force the lease into the past
     with Session(get_engine()) as session:
@@ -121,11 +125,22 @@ def test_expired_lease_is_reclaimed(queue: TranscodeQueue) -> None:
         db_item.lease_expires_at = _utcnow() - timedelta(seconds=1)
         session.commit()
 
-    reclaimed = queue.claim("worker-2")
+    with capture_logs() as logs:
+        reclaimed = queue.claim("worker-2")
+        assert queue.claim("worker-3") is None
     assert reclaimed is not None
     assert reclaimed.id == item.id
     assert reclaimed.worker_id == "worker-2"
     assert reclaimed.attempts == 2
+    assert logs == [
+        {
+            "event": "transcode job lease expired; job reclaimed",
+            "log_level": "warning",
+            "job_id": item.id,
+            "previous_worker_id": "worker-1",
+            "worker_id": "worker-2",
+        }
+    ]
 
 
 def test_heartbeat_extends_only_for_owner(queue: TranscodeQueue) -> None:
