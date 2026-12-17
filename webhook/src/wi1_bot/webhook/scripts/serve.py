@@ -24,7 +24,8 @@ def main() -> None:
 
     queue_worker: ArrQueueWorker | None = None
     queue_config = config.webhook.queue
-    if queue_config.cleanup.enabled or queue_config.manual_interaction_notifications.enabled:
+    notifications = queue_config.manual_interaction_notifications
+    if queue_config.cleanup.enabled or notifications.enabled:
         dashboard_urls: dict[TargetName, str] = {
             "radarr": str(config.radarr.external_url or config.radarr.url),
             "sonarr": str(config.sonarr.external_url or config.sonarr.url),
@@ -45,7 +46,8 @@ def main() -> None:
             poll_interval=queue_config.poll_interval,
             cleanup_enabled=queue_config.cleanup.enabled,
             manually_added=queue_config.cleanup.manually_added,
-            notifications_enabled=queue_config.manual_interaction_notifications.enabled,
+            notifications_enabled=notifications.enabled,
+            import_pending_minutes=notifications.import_pending_minutes,
         )
 
     try:

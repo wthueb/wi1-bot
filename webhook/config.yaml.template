@@ -59,9 +59,11 @@ webhook:
       # also clean up manual downloads and unknown origins, for both protocols (default false)
       manually_added: false
     manual_interaction_notifications:
-      # notify via pushover for blocked imports not resolved by cleanup (default false)
+      # notify via pushover for blocked or persistently pending imports (default false)
       # requires the top-level pushover settings; works independently of cleanup
       enabled: false
+      # minutes before alerting on a pending import (default 15; 0 disables pending alerts)
+      import_pending_minutes: 15
   imdb_popular_list:
     # OriginalLanguage codes in Radarr's IMDb Popular feed; empty includes all
     include_languages: []

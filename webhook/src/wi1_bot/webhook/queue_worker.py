@@ -1,5 +1,7 @@
 import threading
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from time import monotonic
 from urllib.parse import urlsplit, urlunsplit
 
 import structlog
@@ -19,6 +21,12 @@ from wi1_bot.webhook.queue_cleanup import ArrQueueCleanup, OriginCheck
 logger = structlog.get_logger(__name__)
 
 
+@dataclass
+class _NotificationEpisode:
+    pending_since: float | None = None
+    notified: bool = False
+
+
 def _truncate(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -30,7 +38,9 @@ def _notification_body(item: ArrQueueItem) -> str:
         for text in (status.title, *status.messages)
         if text.strip()
     ]
-    if not reasons:
+    if item.is_import_pending:
+        reasons.insert(0, "Import still pending; review this item in Arr.")
+    elif not reasons:
         reasons = ["Automatic import is blocked; review this item in Arr."]
     return _truncate("\n".join([_truncate(item.title, 256), *reasons]), 1024)
 
@@ -58,7 +68,9 @@ class ArrQueueWorker:
             if queue_config.cleanup.enabled
             else None
         )
-        self._notifications_enabled = queue_config.manual_interaction_notifications.enabled
+        notifications = queue_config.manual_interaction_notifications
+        self._notifications_enabled = notifications.enabled
+        self._import_pending_minutes = notifications.import_pending_minutes
         self._pushover = pushover
         urls = dashboard_urls or {}
         self._queue_urls = (
@@ -66,8 +78,8 @@ class ArrQueueWorker:
             if self._notifications_enabled
             else {}
         )
-        self._notified: dict[TargetName, set[int]] = {
-            target.name: set() for target in self._targets
+        self._episodes: dict[TargetName, dict[int, _NotificationEpisode]] = {
+            target.name: {} for target in self._targets
         }
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -111,25 +123,52 @@ class ArrQueueWorker:
             logger.warning("arr queue poll failed", error_type=type(exc).__name__, exc_info=True)
             return
 
+        observed_at = monotonic()
         self._record_poll(target, "success")
         logger.debug("arr queue poll completed", item_count=len(items))
-        notified = self._notified[target.name]
-        notified.intersection_update(item.id for item in items if item.requires_manual_interaction)
+        episodes = self._episodes[target.name]
+        if episodes:
+            for item_id in episodes.keys() - {item.id for item in items}:
+                del episodes[item_id]
         origins: dict[str, OriginCheck] = {}
         for item in items:
             if self._stop.is_set():
                 break
             with bound_contextvars(queue_item_id=item.id, protocol=item.protocol):
                 handled = self._cleanup is not None and self._cleanup.handle(target, item, origins)
-                if (
-                    self._notifications_enabled
-                    and not handled
-                    and item.requires_manual_interaction
-                    and item.id not in notified
-                ):
-                    self._notify(target, item, notified)
+                if handled:
+                    episodes.pop(item.id, None)
+                elif self._notifications_enabled:
+                    self._check_notification(target, item, episodes, observed_at)
 
-    def _notify(self, target: ArrTarget, item: ArrQueueItem, notified: set[int]) -> None:
+    def _check_notification(
+        self,
+        target: ArrTarget,
+        item: ArrQueueItem,
+        episodes: dict[int, _NotificationEpisode],
+        observed_at: float,
+    ) -> None:
+        pending = self._import_pending_minutes > 0 and item.is_import_pending
+        if not pending and not item.requires_manual_interaction:
+            episodes.pop(item.id, None)
+            return
+
+        episode = episodes.get(item.id)
+        if episode is None:
+            episode = episodes[item.id] = _NotificationEpisode()
+
+        if pending:
+            if episode.pending_since is None:
+                episode.pending_since = observed_at
+            if (observed_at - episode.pending_since) / 60 < self._import_pending_minutes:
+                return
+        else:
+            episode.pending_since = None
+
+        if not episode.notified:
+            episode.notified = self._notify(target, item)
+
+    def _notify(self, target: ArrTarget, item: ArrQueueItem) -> bool:
         try:
             push.send(
                 self._pushover,
@@ -142,7 +181,8 @@ class ArrQueueWorker:
         except Exception as exc:
             QUEUE_NOTIFICATIONS.labels(target=target.name, outcome="error").inc()
             logger.warning("arr queue notification failed", error_type=type(exc).__name__)
-        else:
-            notified.add(item.id)
-            QUEUE_NOTIFICATIONS.labels(target=target.name, outcome="sent").inc()
-            logger.info("arr queue notification sent")
+            return False
+
+        QUEUE_NOTIFICATIONS.labels(target=target.name, outcome="sent").inc()
+        logger.info("arr queue notification sent")
+        return True

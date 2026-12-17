@@ -187,19 +187,23 @@ def test_get_queue_items_recognizes_revision_downgrades(
 
 
 @pytest.mark.parametrize(
-    ("state", "expected"),
+    ("state", "blocked", "pending"),
     [
-        ("importBlocked", True),
-        ("IMPORTBLOCKED", True),
-        ("importPending", False),
-        ("importing", False),
-        ("downloading", False),
-        (None, False),
+        ("importBlocked", True, False),
+        ("IMPORTBLOCKED", True, False),
+        ("importPending", False, True),
+        ("IMPORTPENDING", False, True),
+        ("importing", False, False),
+        ("downloading", False, False),
+        (None, False, False),
     ],
 )
-def test_manual_interaction_matches_arr_blocked_state(state: str | None, expected: bool) -> None:
+def test_queue_item_recognizes_blocked_and_pending_states(
+    state: str | None, blocked: bool, pending: bool
+) -> None:
     item = ArrQueueItem.model_validate(_item(trackedDownloadState=state))
-    assert item.requires_manual_interaction is expected
+    assert item.requires_manual_interaction is blocked
+    assert item.is_import_pending is pending
 
 
 def test_custom_format_after_rename_message_matches() -> None:

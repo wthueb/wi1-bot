@@ -34,6 +34,10 @@ class ArrQueueItem(BaseModel):
         return (self.tracked_download_state or "").casefold() == "importblocked"
 
     @property
+    def is_import_pending(self) -> bool:
+        return (self.tracked_download_state or "").casefold() == "importpending"
+
+    @property
     def is_import_downgrade(self) -> bool:
         if self.status.casefold() != "completed":
             return False

@@ -20,7 +20,10 @@ def test_queue_worker_lifecycle_follows_configuration(
         {
             "poll_interval": 5,
             "cleanup": {"enabled": cleanup_enabled, "manually_added": manually_added},
-            "manual_interaction_notifications": {"enabled": notifications_enabled},
+            "manual_interaction_notifications": {
+                "enabled": notifications_enabled,
+                "import_pending_minutes": 20,
+            },
         }
     )
     worker = MagicMock()
@@ -28,6 +31,7 @@ def test_queue_worker_lifecycle_follows_configuration(
     with (
         patch.object(serve_mod.config.webhook, "queue", queue),
         patch.object(serve_mod, "setup_logging"),
+        patch.object(serve_mod.structlog, "get_logger") as get_logger,
         patch.object(serve_mod, "get_db_path"),
         patch.object(serve_mod, "init_db"),
         patch.object(serve_mod, "ArrQueueWorker", return_value=worker) as worker_cls,
@@ -49,6 +53,14 @@ def test_queue_worker_lifecycle_follows_configuration(
             assert kwargs["dashboard_urls"][target.name] == str(arr_config.url)
         worker.start.assert_called_once_with()
         worker.stop.assert_called_once_with()
+        get_logger.return_value.info.assert_any_call(
+            "arr queue worker started",
+            poll_interval=5,
+            cleanup_enabled=cleanup_enabled,
+            manually_added=manually_added,
+            notifications_enabled=notifications_enabled,
+            import_pending_minutes=20,
+        )
     else:
         worker_cls.assert_not_called()
 

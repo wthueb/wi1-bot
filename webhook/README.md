@@ -86,9 +86,14 @@ left for manual review.
 
 ## Manual-interaction Pushover notifications
 
-Enable `webhook.queue.manual_interaction_notifications.enabled` to notify when an Arr
-queue item enters `importBlocked`, matching Arr's native manual-interaction event.
-Pending imports and unrelated download warnings/errors do not trigger notifications.
+Enable `webhook.queue.manual_interaction_notifications.enabled` for Pushover alerts.
+An `importBlocked` item is eligible on the first poll that sees it, matching Arr's
+native manual-interaction event. An `importPending` item is eligible when it is still
+pending at least `webhook.queue.manual_interaction_notifications.import_pending_minutes`
+after the worker first sees it pending (default 15 minutes), even without an Arr
+warning. Set the delay to `0` for blocked-only alerts. Other download states do not
+trigger these notifications.
+
 Notifications and cleanup are independently configurable and both default to disabled.
 One worker polls all configured Arr instances immediately at startup, then every
 `webhook.queue.poll_interval` seconds (default 60). Both features use the same complete
@@ -102,21 +107,24 @@ and Arr's rejection reasons, and a clickable supplementary URL opens that instan
 truncated to Pushover's 1,024-character limit. Use dashboard URLs reachable from your
 notification devices.
 
-Cleanup runs first. Successfully ignored/removed items, including already-resolved
-items, do not notify. Blocked items skipped by cleanup or left unresolved after cleanup
-errors remain eligible. Successfully accepted notifications are remembered in memory
-per instance and queue-item ID, so repeated scans and changed rejection reasons do not
-send duplicates. A successful queue scan showing the item absent or no longer blocked
-resets this state, allowing another notification for a later blocked episode. Failed
-queue scans do not reset it; webhook restarts do.
+Cleanup runs first. Items it resolves do not notify and their notification tracking is
+cleared. Items skipped by cleanup or left unresolved after cleanup errors can still
+notify. The worker remembers timers and successful sends in memory per instance and
+queue-item ID. When pending alerts are enabled, an item can move between pending and
+blocked without sending another alert. A successful scan showing the item absent or
+outside the monitored states resets this deduplication; leaving `importPending` also
+resets the pending timer. Failed scans do not reset either and elapsed time still
+counts, but the worker must see the item pending again before it can alert. A webhook
+restart clears both timers and deduplication.
 
 Failed Pushover sends are retried on subsequent scans while the item remains eligible,
 with a 10-second request timeout. A timeout after Pushover accepts a message can cause
 a duplicate on retry; exactly-once delivery is not guaranteed.
 
 Environment overrides include `WB_WEBHOOK__QUEUE__POLL_INTERVAL`,
-`WB_WEBHOOK__QUEUE__CLEANUP__ENABLED`, and
-`WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__ENABLED`.
+`WB_WEBHOOK__QUEUE__CLEANUP__ENABLED`,
+`WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__ENABLED`, and
+`WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__IMPORT_PENDING_MINUTES`.
 
 ## Autobrr Arr façade
 

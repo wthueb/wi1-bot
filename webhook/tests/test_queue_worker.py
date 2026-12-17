@@ -21,6 +21,12 @@ def send() -> Iterator[MagicMock]:
         yield mock
 
 
+@pytest.fixture
+def clock() -> Iterator[MagicMock]:
+    with patch("wi1_bot.webhook.queue_worker.monotonic", return_value=0.0) as mock:
+        yield mock
+
+
 def _target(name: TargetName = "radarr") -> tuple[ArrTarget, MagicMock]:
     client = MagicMock()
     client.get_download_origin.return_value = "automatic"
@@ -29,7 +35,9 @@ def _target(name: TargetName = "radarr") -> tuple[ArrTarget, MagicMock]:
     ), client
 
 
-def _item(item_id: int = 7, *, downgrade: bool = False) -> ArrQueueItem:
+def _item(
+    item_id: int = 7, *, downgrade: bool = False, state: str = "importBlocked"
+) -> ArrQueueItem:
     return ArrQueueItem.model_validate(
         {
             "id": item_id,
@@ -38,7 +46,7 @@ def _item(item_id: int = 7, *, downgrade: bool = False) -> ArrQueueItem:
             "status": "completed",
             "downloadId": "download-7",
             "trackedDownloadStatus": "warning",
-            "trackedDownloadState": "importBlocked",
+            "trackedDownloadState": state,
             "statusMessages": [
                 {
                     "title": "Movie.mkv",
@@ -58,9 +66,17 @@ def _worker(
     *,
     cleanup: bool = False,
     urls: dict[TargetName, str] | None = None,
+    notifications: bool = True,
+    import_pending_minutes: int = 15,
 ) -> ArrQueueWorker:
     config = QueueConfig.model_validate(
-        {"cleanup": {"enabled": cleanup}, "manual_interaction_notifications": {"enabled": True}}
+        {
+            "cleanup": {"enabled": cleanup},
+            "manual_interaction_notifications": {
+                "enabled": notifications,
+                "import_pending_minutes": import_pending_minutes,
+            },
+        }
     )
     return ArrQueueWorker(
         targets,
@@ -97,9 +113,11 @@ def test_notification_content_and_dashboard_link(
     client.remove_queue_item.assert_not_called()
 
 
-@pytest.mark.parametrize("state", [None, "downloading", "importPending", "importing", "imported"])
+@pytest.mark.parametrize("state", [None, "downloading", "importing", "imported"])
 @pytest.mark.parametrize("status", ["warning", "error", "ok"])
-def test_nonblocked_items_do_not_notify(state: str | None, status: str, send: MagicMock) -> None:
+def test_unrelated_states_do_not_notify(
+    state: str | None, status: str, send: MagicMock, clock: MagicMock
+) -> None:
     target, client = _target()
     client.get_queue_items.return_value = [
         _item().model_copy(
@@ -109,8 +127,202 @@ def test_nonblocked_items_do_not_notify(state: str | None, status: str, send: Ma
             }
         )
     ]
-    _worker([target]).run_once()
+    worker = _worker([target])
+    worker.run_once()
+    clock.return_value = 3600
+    worker.run_once()
     send.assert_not_called()
+
+
+@pytest.mark.parametrize("with_reasons", [False, True])
+def test_pending_alert_at_threshold(with_reasons: bool, send: MagicMock, clock: MagicMock) -> None:
+    target, client = _target("radarr4k")
+    item = _item(state="IMPORTPENDING")
+    if not with_reasons:
+        item = item.model_copy(update={"status_messages": [], "tracked_download_status": "ok"})
+    client.get_queue_items.return_value = [item]
+    worker = _worker([target], import_pending_minutes=2)
+    worker.run_once()
+    clock.return_value = 119.99
+    worker.run_once()
+    send.assert_not_called()
+
+    clock.return_value = 120
+    worker.run_once()
+    clock.return_value = 121
+    worker.run_once()
+
+    send.assert_called_once()
+    body = "Movie.2026\nImport still pending; review this item in Arr."
+    if with_reasons:
+        body += "\nMovie.mkv\nNot enough free space"
+    assert send.call_args.args[1] == body
+    assert send.call_args.kwargs["title"] == "radarr4k: manual interaction required"
+    assert send.call_args.kwargs["url"] == "https://arr.example/activity/queue"
+    assert client.get_queue_items.call_count == 4
+    client.get_download_origin.assert_not_called()
+
+
+@pytest.mark.parametrize("notifications", [False, True])
+def test_pending_alerts_can_be_disabled(
+    notifications: bool, send: MagicMock, clock: MagicMock
+) -> None:
+    target, client = _target()
+    client.get_queue_items.return_value = [_item(state="importPending")]
+    worker = _worker(
+        [target], notifications=notifications, import_pending_minutes=0 if notifications else 15
+    )
+    worker.run_once()
+    clock.return_value = 3600
+    worker.run_once()
+    send.assert_not_called()
+
+    client.get_queue_items.return_value = [_item()]
+    worker.run_once()
+    assert send.call_count == int(notifications)
+
+
+@pytest.mark.parametrize("pending_alerted_first", [False, True])
+def test_pending_and_blocked_share_one_alert(
+    pending_alerted_first: bool, send: MagicMock, clock: MagicMock
+) -> None:
+    target, client = _target()
+    pending = _item(state="importPending")
+    blocked = _item()
+    client.get_queue_items.return_value = [pending]
+    worker = _worker([target], import_pending_minutes=1)
+    worker.run_once()
+    send.assert_not_called()
+
+    clock.return_value = 60 if pending_alerted_first else 30
+    client.get_queue_items.return_value = [pending if pending_alerted_first else blocked]
+    worker.run_once()
+    send.assert_called_once()
+    assert ("Import still pending" in send.call_args.args[1]) is pending_alerted_first
+
+    for item in [blocked, pending, pending, blocked]:
+        clock.return_value += 60
+        client.get_queue_items.return_value = [item]
+        worker.run_once()
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize("recovered", [[], [_item(state="importing")]])
+def test_pending_timer_and_deduplication_reset_after_recovery(
+    recovered: list[ArrQueueItem], send: MagicMock, clock: MagicMock
+) -> None:
+    target, client = _target()
+    pending = _item(state="importPending")
+    client.get_queue_items.side_effect = [[pending], [pending], recovered, [pending], [pending]]
+    worker = _worker([target], import_pending_minutes=1)
+    for now in [0, 60, 70, 80]:
+        clock.return_value = now
+        worker.run_once()
+    send.assert_called_once()
+
+    clock.return_value = 140
+    worker.run_once()
+    assert send.call_count == 2
+
+
+def test_blocked_observation_resets_pending_timer_even_if_send_fails(
+    send: MagicMock, clock: MagicMock
+) -> None:
+    target, client = _target()
+    pending = _item(state="importPending")
+    client.get_queue_items.side_effect = [[pending], [_item()], [pending], [pending]]
+    send.side_effect = [PushDeliveryError("rejected"), None]
+    worker = _worker([target], import_pending_minutes=1)
+    for now in [0, 30, 60]:
+        clock.return_value = now
+        worker.run_once()
+    send.assert_called_once()
+
+    clock.return_value = 120
+    worker.run_once()
+    assert send.call_count == 2
+    assert "Import still pending" in send.call_args.args[1]
+
+
+def test_pending_alert_waits_for_successful_poll_and_retries_failed_send(
+    send: MagicMock, clock: MagicMock
+) -> None:
+    target, client = _target()
+    pending = _item(state="importPending")
+    client.get_queue_items.side_effect = [
+        [pending],
+        RuntimeError("poll failed"),
+        [pending],
+        [pending],
+        [pending],
+    ]
+    send.side_effect = [PushDeliveryError("rejected"), None]
+    worker = _worker([target], import_pending_minutes=1)
+    for now, expected_attempts in [(0, 0), (60, 0), (70, 1), (80, 2), (90, 2)]:
+        clock.return_value = now
+        worker.run_once()
+        assert send.call_count == expected_attempts
+
+
+@pytest.mark.parametrize("result", ["removed", "already_resolved", "manual", "remove_error"])
+def test_pending_cleanup_runs_first_and_resolved_items_lose_tracking(
+    result: str, send: MagicMock, clock: MagicMock
+) -> None:
+    target, client = _target()
+    pending = _item(state="importPending")
+    client.get_queue_items.side_effect = [
+        [pending],
+        [_item(downgrade=True, state="importPending")],
+        [pending],
+        [pending],
+    ]
+    if result == "manual":
+        client.get_download_origin.return_value = "manual"
+    elif result == "already_resolved":
+        client.remove_queue_item.side_effect = ArrQueueItemNotFound("gone")
+    elif result == "remove_error":
+        client.remove_queue_item.side_effect = RuntimeError("unavailable")
+    worker = _worker([target], cleanup=True, import_pending_minutes=1)
+    worker.run_once()
+    clock.return_value = 60
+    worker.run_once()
+
+    resolved = result in {"removed", "already_resolved"}
+    assert send.call_count == (0 if resolved else 1)
+    assert client.remove_queue_item.call_count == (0 if result == "manual" else 1)
+    clock.return_value = 70
+    worker.run_once()
+    assert send.call_count == (0 if resolved else 1)
+    clock.return_value = 130
+    worker.run_once()
+    send.assert_called_once()
+    assert client.get_queue_items.call_count == 4
+
+
+def test_pending_timer_is_scoped_to_instance_and_resets_on_restart(
+    send: MagicMock, clock: MagicMock
+) -> None:
+    radarr, radarr_client = _target()
+    sonarr, sonarr_client = _target("sonarr")
+    pending = _item(state="importPending")
+    radarr_client.get_queue_items.return_value = [pending]
+    sonarr_client.get_queue_items.return_value = []
+    worker = _worker([radarr, sonarr], import_pending_minutes=1)
+    worker.run_once()
+
+    clock.return_value = 60
+    sonarr_client.get_queue_items.return_value = [pending]
+    worker.run_once()
+    send.assert_called_once()
+    assert send.call_args.kwargs["title"] == "radarr: manual interaction required"
+
+    clock.return_value = 120
+    restarted = _worker([radarr, sonarr], import_pending_minutes=1)
+    restarted.run_once()
+    send.assert_called_once()
+    clock.return_value = 180
+    restarted.run_once()
+    assert send.call_count == 3
 
 
 @pytest.mark.parametrize("result", [None, ArrQueueItemNotFound("gone")])
@@ -181,15 +393,13 @@ def test_repeated_scans_and_reason_changes_are_deduplicated(send: MagicMock) -> 
     assert client.get_queue_items.call_count == 3
 
 
-@pytest.mark.parametrize(
-    "recovered", [[], [_item().model_copy(update={"tracked_download_state": "importPending"})]]
-)
-def test_recovery_or_disappearance_allows_new_notification(
+@pytest.mark.parametrize("recovered", [[], [_item(state="importPending")]])
+def test_blocked_only_recovery_or_disappearance_allows_new_notification(
     recovered: list[ArrQueueItem], send: MagicMock
 ) -> None:
     target, client = _target()
     client.get_queue_items.side_effect = [[_item()], recovered, [_item()]]
-    worker = _worker([target])
+    worker = _worker([target], import_pending_minutes=0)
     for _ in range(3):
         worker.run_once()
     assert send.call_count == 2

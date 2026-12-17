@@ -27,6 +27,11 @@ class QueueCleanupConfig(BaseModel):
 
 class ManualInteractionNotificationsConfig(BaseModel):
     enabled: bool = False
+    import_pending_minutes: int = Field(
+        default=15,
+        ge=0,
+        description="Minutes before alerting on a pending import; 0 disables pending alerts",
+    )
 
 
 class QueueConfig(BaseModel):

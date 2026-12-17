@@ -37,6 +37,7 @@ def test_queue_features_are_opt_in_with_sixty_second_default() -> None:
     assert queue.cleanup.enabled is False
     assert queue.cleanup.manually_added is False
     assert queue.manual_interaction_notifications.enabled is False
+    assert queue.manual_interaction_notifications.import_pending_minutes == 15
     assert queue.poll_interval == 60
 
 
@@ -152,7 +153,10 @@ def test_notification_yaml_and_environment_precedence(
                     "queue": {
                         "poll_interval": 12.5,
                         "cleanup": {"enabled": False},
-                        "manual_interaction_notifications": {"enabled": True},
+                        "manual_interaction_notifications": {
+                            "enabled": True,
+                            "import_pending_minutes": 20,
+                        },
                     }
                 },
             }
@@ -161,16 +165,29 @@ def test_notification_yaml_and_environment_precedence(
     monkeypatch.setenv("WB_CONFIG_PATH", str(config_path))
     settings = Config()
     assert settings.webhook.queue.manual_interaction_notifications.enabled is True
+    assert settings.webhook.queue.manual_interaction_notifications.import_pending_minutes == 20
     assert settings.webhook.queue.cleanup.enabled is False
     assert settings.webhook.queue.poll_interval == 12.5
     assert settings.pushover is not None
     assert settings.pushover.devices == "phone,tablet"
 
     monkeypatch.setenv("WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__ENABLED", "false")
+    monkeypatch.setenv(
+        "WB_WEBHOOK__QUEUE__MANUAL_INTERACTION_NOTIFICATIONS__IMPORT_PENDING_MINUTES", "0"
+    )
     monkeypatch.setenv("WB_WEBHOOK__QUEUE__POLL_INTERVAL", "30")
     settings = Config()
     assert settings.webhook.queue.manual_interaction_notifications.enabled is False
+    assert settings.webhook.queue.manual_interaction_notifications.import_pending_minutes == 0
     assert settings.webhook.queue.poll_interval == 30
+
+
+@pytest.mark.parametrize("minutes", [-1, 1.5, "invalid", None])
+def test_invalid_pending_notification_delay_is_rejected(minutes: object) -> None:
+    with pytest.raises(ValidationError, match="import_pending_minutes"):
+        QueueConfig.model_validate(
+            {"manual_interaction_notifications": {"import_pending_minutes": minutes}}
+        )
 
 
 def test_notifications_require_pushover(monkeypatch: pytest.MonkeyPatch) -> None:
