@@ -1,5 +1,12 @@
 # Changelog
 
+## [5.1.0](https://github.com/wthueb/wi1-bot/compare/v5.0.0...v5.1.0) (2026-12-17)
+
+
+### Features
+
+* **webhook:** manual interaction notifications for stalled importPending events ([64f99b7](https://github.com/wthueb/wi1-bot/commit/64f99b724470f609503271806d6db2d54c6e72ff))
+
 ## [5.0.0](https://github.com/wthueb/wi1-bot/compare/v4.9.0...v5.0.0) (2026-12-13)
 
 
